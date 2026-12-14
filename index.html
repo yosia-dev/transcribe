@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://generativelanguage.googleapis.com">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src blob:; connect-src 'self' https://generativelanguage.googleapis.com">
 <meta name="theme-color" content="#0f6e6e">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon-192.png">
@@ -29,6 +29,7 @@ input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
 .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
 ul{margin:2px 0;padding-inline-start:20px}
 summary{cursor:pointer;font-weight:600}
+progress{width:100%;height:10px;margin-top:12px;accent-color:var(--accent)}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -46,6 +47,8 @@ summary{cursor:pointer;font-weight:600}
     <option value="transcript">תמלול בלבד</option>
   </select>
   <button class="primary" id="go" disabled>התחל</button>
+  <progress id="bar" max="100" hidden aria-label="התקדמות"></progress>
+  <p class="muted" id="elapsed" hidden></p>
   <p id="status" role="status" aria-live="polite"></p>
 </section>
 
@@ -103,6 +106,37 @@ function setFile(f) {
 function status(msg, isError) {
   $('status').textContent = msg;
   $('status').className = isError ? 'err' : 'muted';
+}
+
+/* ---------- progress ---------- */
+let timer;
+const clock = sec => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
+function percent(p) {
+  if (p == null) $('bar').removeAttribute('value');
+  else $('bar').value = p;
+}
+function startProgress() {
+  const t0 = Date.now();
+  const tick = () => $('elapsed').textContent = 'זמן שעבר: ' + clock((Date.now() - t0) / 1000);
+  tick();
+  timer = setInterval(tick, 1000);
+  percent(null);
+  $('bar').hidden = $('elapsed').hidden = false;
+}
+function stopProgress() {
+  clearInterval(timer);
+  $('bar').hidden = true;
+}
+function durationOf(f) {
+  return new Promise(resolve => {
+    const a = document.createElement('audio'), url = URL.createObjectURL(f);
+    const done = d => { URL.revokeObjectURL(url); resolve(Number.isFinite(d) && d > 0 ? d : 0); };
+    a.preload = 'metadata';
+    a.onloadedmetadata = () => done(a.duration);
+    a.onerror = () => done(0);
+    setTimeout(() => done(0), 4000);
+    a.src = url;
+  });
 }
 
 /* ---------- Gemini ---------- */
@@ -183,6 +217,36 @@ async function generate(part, prompt, config) {
   return { text, cut: cand.finishReason === 'MAX_TOKENS' };
 }
 
+/* Same request as generate(), but the text arrives in pieces. */
+async function generateStream(part, prompt, onText) {
+  const model = store.get('model', DEFAULT_MODEL);
+  const res = await call(`${API}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ contents: [{ parts: [part, { text: prompt }] }] })
+  });
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '', text = '', reason = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    buffer += value || '';
+    const lines = buffer.split('\n');
+    buffer = done ? '' : lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith('data:')) continue;
+      const data = JSON.parse(line.slice(5));
+      if (data.error) throw new Error(data.error.message);
+      const cand = data.candidates?.[0];
+      reason = cand?.finishReason || data.promptFeedback?.blockReason || reason;
+      const piece = (cand?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+      if (piece) { text += piece; onText(text); }
+    }
+    if (done) break;
+  }
+  if (!text.trim()) throw new Error('לא התקבלה תשובה (' + (reason || 'ללא סיבה') + ').');
+  return { text: text.trim(), cut: reason !== 'STOP' };
+}
+
 const list = { type: 'ARRAY', items: { type: 'STRING' } };
 const SUMMARY_CONFIG = {
   response_mime_type: 'application/json',
@@ -226,7 +290,11 @@ function render(r) {
       box.append(el('h3', label), ul);
     }
   }
-  if (r.transcript) box.append(el('h3', 'תמלול'), el('div', r.transcript, 'text'));
+  if (r.transcript) {
+    const t = el('div', r.transcript, 'text');
+    t.id = 'transcript';
+    box.append(el('h3', 'תמלול'), t);
+  }
   const row = el('div', '', 'row');
   const copy = el('button', 'העתקה');
   copy.onclick = async () => {
@@ -273,7 +341,9 @@ async function run() {
   let uploaded, lock;
   try {
     try { lock = await navigator.wakeLock?.request('screen'); } catch {}
+    startProgress();
     status('קורא את הקובץ…');
+    const duration = await durationOf(current);
     uploaded = await prepare(current, mimeOf(current));
     if (mode !== 'transcript') {
       status('מסכם…');
@@ -284,15 +354,27 @@ async function run() {
     }
     if (mode !== 'summary') {
       status('מתמלל… בהקלטה ארוכה זה לוקח כמה דקות.');
-      const out = await generate(uploaded.part, TRANSCRIPT_PROMPT);
-      r.transcript = out.text + (out.cut ? '\n\n[התמלול נקטע כי ההקלטה ארוכה מדי]' : '');
+      const out = await generateStream(uploaded.part, TRANSCRIPT_PROMPT, text => {
+        r.transcript = text;
+        const live = !$('result').hidden && $('transcript');
+        if (live) live.textContent = text; else render(r);
+        const last = [...text.matchAll(/\[(?:(\d+):)?(\d+):(\d\d)\]/g)].pop();
+        if (last && duration) {
+          const p = Math.min(99, Math.round(100 * ((+last[1] || 0) * 3600 + +last[2] * 60 + +last[3]) / duration));
+          percent(p);
+          status(`מתמלל… ${p}%`);
+        }
+      });
+      r.transcript = out.text + (out.cut ? '\n\n[התמלול נקטע לפני הסוף]' : '');
       render(r);
     }
     status('מוכן.');
     try { await db('readwrite', s => s.delete('pending')); } catch {}
   } catch (err) {
+    if (r.transcript) { r.transcript += '\n\n[התמלול נקטע לפני הסוף]'; render(r); }
     status(err instanceof TypeError ? 'אין חיבור לשרת. בדוק את הרשת ונסה שוב.' : err.message, true);
   } finally {
+    stopProgress();
     if (r.summary || r.transcript) saveHistory([r, ...loadHistory()].slice(0, 30));
     if (uploaded?.name) call(`${API}/v1beta/${uploaded.name}`, { method: 'DELETE' }, 1).catch(() => {});
     lock?.release().catch(() => {});
