@@ -123,7 +123,28 @@ function startProgress() {
   percent(null);
   $('bar').hidden = $('elapsed').hidden = false;
 }
+/* Gemini reports nothing while it works, so waiting stages show an estimate
+   that is corrected by how long earlier runs actually took. */
+let estimator;
+function estimate(kind, seconds, label, cap = 95) {
+  const factor = +store.get('factor_' + kind, '1') || 1, expected = seconds * factor, t0 = Date.now();
+  const tick = () => {
+    const x = (Date.now() - t0) / 1000 / expected;
+    const share = x < 0.8 ? x : 0.8 + 0.2 * (1 - Math.exp(-(x - 0.8) / 0.4));
+    const p = Math.round(cap * share);
+    percent(p);
+    status(`${label} ${p}% (משוער)`);
+  };
+  clearInterval(estimator);
+  tick();
+  estimator = setInterval(tick, 500);
+  return ok => {
+    clearInterval(estimator);
+    if (ok) store.set('factor_' + kind, String(Math.min(5, Math.max(0.2, (factor + (Date.now() - t0) / 1000 / seconds) / 2))));
+  };
+}
 function stopProgress() {
+  clearInterval(estimator);
   clearInterval(timer);
   $('bar').hidden = true;
 }
@@ -172,6 +193,30 @@ const toBase64 = blob => new Promise((resolve, reject) => {
   r.readAsDataURL(blob);
 });
 
+function uploadBytes(url, f) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open('POST', url);
+    x.setRequestHeader('x-goog-api-key', store.get('key', ''));
+    x.setRequestHeader('X-Goog-Upload-Offset', '0');
+    x.setRequestHeader('X-Goog-Upload-Command', 'upload, finalize');
+    x.upload.onprogress = e => {
+      if (!e.lengthComputable) return;
+      const p = Math.round(100 * e.loaded / e.total);
+      percent(p);
+      status(`מעלה את הקובץ… ${p}%`);
+    };
+    x.onload = () => {
+      try {
+        if (x.status !== 200) throw 0;
+        resolve(JSON.parse(x.responseText));
+      } catch { reject(new Error('העלאת הקובץ נכשלה (' + x.status + ').')); }
+    };
+    x.onerror = () => reject(new TypeError('network'));
+    x.send(f);
+  });
+}
+
 /* Small files go inline; large ones through the Files API. */
 async function prepare(f, mime) {
   if (f.size <= INLINE_LIMIT) return { part: { inline_data: { mime_type: mime, data: await toBase64(f) } } };
@@ -189,11 +234,7 @@ async function prepare(f, mime) {
   });
   const uploadUrl = start.headers.get('x-goog-upload-url');
   if (!uploadUrl) throw new Error('העלאת הקובץ הגדול נכשלה (לא התקבלה כתובת העלאה).');
-  let info = (await (await call(uploadUrl, {
-    method: 'POST',
-    headers: { 'X-Goog-Upload-Offset': '0', 'X-Goog-Upload-Command': 'upload, finalize' },
-    body: f
-  }, 1)).json()).file;
+  let info = (await uploadBytes(uploadUrl, f)).file;
   for (let i = 0; info.state === 'PROCESSING' && i < 100; i++) {
     status('גוגל מעבדת את הקובץ…');
     await new Promise(r => setTimeout(r, 3000));
@@ -256,7 +297,7 @@ const SUMMARY_CONFIG = {
     required: ['title', 'summary', 'key_points', 'decisions', 'action_items']
   }
 };
-const SUMMARY_PROMPT = 'האזן להקלטה וסכם אותה בעברית. title: כותרת קצרה. summary: 2 עד 5 משפטים. key_points: הנקודות העיקריות. decisions: החלטות שהתקבלו. action_items: משימות, עם האחראי והמועד אם נאמרו. הסתמך רק על מה שנאמר בהקלטה. אם אין החלטות או משימות, החזר רשימה ריקה.';
+const SUMMARY_PROMPT = 'סכם בעברית את השיחה המצורפת (הקלטה או תמלול). title: כותרת קצרה. summary: 2 עד 5 משפטים. key_points: הנקודות העיקריות. decisions: החלטות שהתקבלו. action_items: משימות, עם האחראי והמועד אם נאמרו. הסתמך רק על מה שנאמר בה. אם אין החלטות או משימות, החזר רשימה ריקה.';
 const TRANSCRIPT_PROMPT = 'תמלל את ההקלטה במלואה, מילה במילה, בשפה שבה נאמרו הדברים. התחל כל חילופי דובר בשורה חדשה בפורמט: [MM:SS] דובר 1: הטקסט. השתמש בשם הדובר רק אם ברור מההקלטה. קטע לא ברור סמן [לא ברור]. אל תסכם ואל תוסיף הערות.';
 
 /* ---------- results ---------- */
@@ -338,40 +379,52 @@ async function run() {
   $('result').hidden = true;
   const current = file, mode = $('mode').value;
   const r = { id: Date.now(), name: current.name, date: new Date().toLocaleString('he-IL', { dateStyle: 'short', timeStyle: 'short' }) };
-  let uploaded, lock;
+  let uploaded, lock, complete = false;
   try {
     try { lock = await navigator.wakeLock?.request('screen'); } catch {}
     startProgress();
     status('קורא את הקובץ…');
     const duration = await durationOf(current);
     uploaded = await prepare(current, mimeOf(current));
-    if (mode !== 'transcript') {
-      status('מסכם…');
-      const out = await generate(uploaded.part, SUMMARY_PROMPT, SUMMARY_CONFIG);
-      r.summary = JSON.parse(out.text);
-      r.title = r.summary.title;
-      render(r);
-    }
+    const steps = mode === 'both' ? 2 : 1;
     if (mode !== 'summary') {
-      status('מתמלל… בהקלטה ארוכה זה לוקח כמה דקות.');
+      const label = steps > 1 ? 'שלב 1 מתוך 2: מתמלל…' : 'מתמלל…';
+      let started = false, shown = 0;
+      const stop = estimate('start', 8 + duration * 0.02, label, 10);
       const out = await generateStream(uploaded.part, TRANSCRIPT_PROMPT, text => {
+        if (!started) { started = true; stop(true); shown = +$('bar').value || 0; percent(shown); status(label); }
         r.transcript = text;
         const live = !$('result').hidden && $('transcript');
         if (live) live.textContent = text; else render(r);
         const last = [...text.matchAll(/\[(?:(\d+):)?(\d+):(\d\d)\]/g)].pop();
         if (last && duration) {
-          const p = Math.min(99, Math.round(100 * ((+last[1] || 0) * 3600 + +last[2] * 60 + +last[3]) / duration));
-          percent(p);
-          status(`מתמלל… ${p}%`);
+          const at = (+last[1] || 0) * 3600 + +last[2] * 60 + +last[3];
+          shown = Math.max(shown, Math.min(99, Math.round(100 * at / duration)));
+          percent(shown);
+          status(`${label} ${shown}%`);
         }
       });
+      complete = !out.cut;
       r.transcript = out.text + (out.cut ? '\n\n[התמלול נקטע לפני הסוף]' : '');
+      render(r);
+    }
+    if (mode !== 'transcript') {
+      const label = steps > 1 ? 'שלב 2 מתוך 2: מסכם…' : 'מסכם…';
+      // A full transcript is quicker to summarize than the audio itself.
+      const stop = complete
+        ? estimate('text', 8 + duration * 0.005, label)
+        : estimate('audio', 12 + duration * 0.03, label);
+      const source = complete ? { text: 'תמלול השיחה:\n' + r.transcript } : uploaded.part;
+      const out = await generate(source, SUMMARY_PROMPT, SUMMARY_CONFIG);
+      stop(true);
+      r.summary = JSON.parse(out.text);
+      r.title = r.summary.title;
       render(r);
     }
     status('מוכן.');
     try { await db('readwrite', s => s.delete('pending')); } catch {}
   } catch (err) {
-    if (r.transcript) { r.transcript += '\n\n[התמלול נקטע לפני הסוף]'; render(r); }
+    if (r.transcript && !complete) { r.transcript += '\n\n[התמלול נקטע לפני הסוף]'; render(r); }
     status(err instanceof TypeError ? 'אין חיבור לשרת. בדוק את הרשת ונסה שוב.' : err.message, true);
   } finally {
     stopProgress();
