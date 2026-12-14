@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://generativelanguage.googleapis.com">
+<meta name="theme-color" content="#0f6e6e">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<title>תמלול וסיכום שיחות</title>
+<style>
+:root{--bg:#f4f6f8;--card:#fff;--ink:#17222b;--muted:#5d6b76;--line:#dde3e8;--accent:#0f6e6e;--on:#fff;--err:#b3261e}
+@media (prefers-color-scheme:dark){:root{--bg:#101619;--card:#1a2227;--ink:#e8eef1;--muted:#9aa9b2;--line:#2c373e;--accent:#4fbdb8;--on:#06201f;--err:#ffb4ab}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding:16px}
+h1{font-size:1.35rem;margin:4px 0 16px}
+h2{font-size:1.05rem;margin:0 0 8px}
+h3{font-size:.95rem;margin:12px 0 2px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px}
+button,.btn{font:inherit;border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:10px;padding:10px 14px;cursor:pointer;display:inline-block}
+.primary{background:var(--accent);color:var(--on);border-color:var(--accent);font-weight:600;width:100%;margin-top:10px}
+button:disabled{opacity:.5}
+input,select{font:inherit;width:100%;padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);margin:4px 0 10px}
+input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
+.muted{color:var(--muted);font-size:.9rem}
+.err{color:var(--err)}
+.text{white-space:pre-wrap;overflow-wrap:anywhere}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+ul{margin:2px 0;padding-inline-start:20px}
+summary{cursor:pointer;font-weight:600}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>תמלול וסיכום שיחות</h1>
+
+<section class="card">
+  <label class="btn">בחירת קובץ שמע<input type="file" id="pick" accept="audio/*,video/mp4,video/3gpp,.m4a,.opus"></label>
+  <p class="muted" id="fileInfo">אפשר גם לשתף הקלטה מכל אפליקציה אל "תמלול".</p>
+  <label for="mode">מה להפיק</label>
+  <select id="mode">
+    <option value="both">סיכום ותמלול</option>
+    <option value="summary">סיכום בלבד</option>
+    <option value="transcript">תמלול בלבד</option>
+  </select>
+  <button class="primary" id="go" disabled>התחל</button>
+  <p id="status" role="status" aria-live="polite"></p>
+</section>
+
+<section class="card" id="result" hidden></section>
+
+<section class="card" id="historyBox" hidden>
+  <details><summary>תוצאות קודמות</summary><div id="history"></div></details>
+</section>
+
+<section class="card">
+  <details id="settings">
+    <summary>הגדרות</summary>
+    <label for="key">מפתח Gemini API</label>
+    <input id="key" type="password" autocomplete="off" dir="ltr">
+    <label for="model">מודל</label>
+    <input id="model" dir="ltr" autocomplete="off">
+    <button id="save">שמירה</button>
+    <p class="muted">המפתח נשמר בטלפון בלבד. ההקלטה נשלחת לגוגל לעיבוד. בשכבה החינמית התוכן משמש את גוגל לשיפור מוצרים.</p>
+  </details>
+</section>
+</main>
+
+<script>
+const API = 'https://generativelanguage.googleapis.com';
+const DEFAULT_MODEL = 'gemini-3.8-flash';
+const INLINE_LIMIT = 14 * 1024 * 1024;
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d) { try { return localStorage.getItem(k) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, v); return true; } catch { return false; } }
+};
+let file = null, busy = false;
+
+/* ---------- pending shared file ---------- */
+function db(mode, fn) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('transcriber', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('files');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const tx = open.result.transaction('files', mode);
+      const req = fn(tx.objectStore('files'));
+      tx.oncomplete = () => resolve(req.result);
+      tx.onerror = () => reject(tx.error);
+    };
+  });
+}
+
+function setFile(f) {
+  file = f;
+  $('fileInfo').textContent = f ? `${f.name} · ${(f.size / 1048576).toFixed(1)} MB` : '';
+  $('go').disabled = !f || busy;
+  status('');
+}
+function status(msg, isError) {
+  $('status').textContent = msg;
+  $('status').className = isError ? 'err' : 'muted';
+}
+
+/* ---------- Gemini ---------- */
+function mimeOf(f) {
+  const ext = (f.name.split('.').pop() || '').toLowerCase();
+  const byExt = { m4a:'audio/m4a', mp3:'audio/mp3', wav:'audio/wav', ogg:'audio/ogg', opus:'audio/ogg', aac:'audio/aac', flac:'audio/flac', webm:'audio/webm', aiff:'audio/aiff', mp4:'video/mp4', '3gp':'video/3gpp' };
+  if (ext === 'amr' || f.type === 'audio/amr') throw new Error('קובצי AMR לא נתמכים. צריך להמיר ל-M4A או MP3.');
+  if (byExt[ext]) return byExt[ext];
+  if (['audio/mp4', 'audio/x-m4a'].includes(f.type)) return 'audio/m4a';
+  if (f.type) return f.type;
+  throw new Error('לא זוהה סוג הקובץ.');
+}
+
+async function call(url, opts = {}, tries = 3) {
+  for (let i = 1; ; i++) {
+    const res = await fetch(url, { ...opts, headers: { 'x-goog-api-key': store.get('key', ''), ...opts.headers } });
+    if (res.ok) return res;
+    if ([429, 500, 503].includes(res.status) && i < tries) {
+      await new Promise(r => setTimeout(r, i * 4000));
+      continue;
+    }
+    let detail = '';
+    try { detail = (await res.json()).error.message; } catch {}
+    const known = { 400: 'הבקשה נדחתה. בדוק את המפתח ואת סוג הקובץ.', 403: 'המפתח לא מורשה.', 404: 'המודל לא נמצא. בדוק את שם המודל בהגדרות.', 429: 'חרגת ממכסת השימוש. נסה מאוחר יותר.', 503: 'השירות עמוס. נסה שוב בעוד כמה דקות.' };
+    throw new Error(`${known[res.status] || 'שגיאה ' + res.status}${detail ? '\n' + detail : ''}`);
+  }
+}
+
+const toBase64 = blob => new Promise((resolve, reject) => {
+  const r = new FileReader();
+  r.onload = () => resolve(r.result.split(',')[1]);
+  r.onerror = () => reject(r.error);
+  r.readAsDataURL(blob);
+});
+
+/* Small files go inline; large ones through the Files API. */
+async function prepare(f, mime) {
+  if (f.size <= INLINE_LIMIT) return { part: { inline_data: { mime_type: mime, data: await toBase64(f) } } };
+  status('מעלה את הקובץ…');
+  const start = await call(`${API}/upload/v1beta/files`, {
+    method: 'POST',
+    headers: {
+      'X-Goog-Upload-Protocol': 'resumable',
+      'X-Goog-Upload-Command': 'start',
+      'X-Goog-Upload-Header-Content-Length': String(f.size),
+      'X-Goog-Upload-Header-Content-Type': mime,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ file: { display_name: 'recording' } })
+  });
+  const uploadUrl = start.headers.get('x-goog-upload-url');
+  if (!uploadUrl) throw new Error('העלאת הקובץ הגדול נכשלה (לא התקבלה כתובת העלאה).');
+  let info = (await (await call(uploadUrl, {
+    method: 'POST',
+    headers: { 'X-Goog-Upload-Offset': '0', 'X-Goog-Upload-Command': 'upload, finalize' },
+    body: f
+  }, 1)).json()).file;
+  for (let i = 0; info.state === 'PROCESSING' && i < 100; i++) {
+    status('גוגל מעבדת את הקובץ…');
+    await new Promise(r => setTimeout(r, 3000));
+    info = await (await call(`${API}/v1beta/${info.name}`)).json();
+  }
+  if (info.state && info.state !== 'ACTIVE') throw new Error('עיבוד הקובץ נכשל.');
+  return { part: { file_data: { mime_type: mime, file_uri: info.uri } }, name: info.name };
+}
+
+async function generate(part, prompt, config) {
+  const model = store.get('model', DEFAULT_MODEL);
+  const res = await call(`${API}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ contents: [{ parts: [part, { text: prompt }] }], generation_config: config })
+  });
+  const data = await res.json();
+  const cand = data.candidates?.[0];
+  const text = (cand?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('').trim();
+  if (!text) throw new Error('לא התקבלה תשובה (' + (cand?.finishReason || data.promptFeedback?.blockReason || 'ללא סיבה') + ').');
+  return { text, cut: cand.finishReason === 'MAX_TOKENS' };
+}
+
+const list = { type: 'ARRAY', items: { type: 'STRING' } };
+const SUMMARY_CONFIG = {
+  response_mime_type: 'application/json',
+  response_schema: {
+    type: 'OBJECT',
+    properties: { title: { type: 'STRING' }, summary: { type: 'STRING' }, key_points: list, decisions: list, action_items: list },
+    required: ['title', 'summary', 'key_points', 'decisions', 'action_items']
+  }
+};
+const SUMMARY_PROMPT = 'האזן להקלטה וסכם אותה בעברית. title: כותרת קצרה. summary: 2 עד 5 משפטים. key_points: הנקודות העיקריות. decisions: החלטות שהתקבלו. action_items: משימות, עם האחראי והמועד אם נאמרו. הסתמך רק על מה שנאמר בהקלטה. אם אין החלטות או משימות, החזר רשימה ריקה.';
+const TRANSCRIPT_PROMPT = 'תמלל את ההקלטה במלואה, מילה במילה, בשפה שבה נאמרו הדברים. התחל כל חילופי דובר בשורה חדשה בפורמט: [MM:SS] דובר 1: הטקסט. השתמש בשם הדובר רק אם ברור מההקלטה. קטע לא ברור סמן [לא ברור]. אל תסכם ואל תוסיף הערות.';
+
+/* ---------- results ---------- */
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+function asText(r) {
+  let out = r.title || r.name;
+  const s = r.summary;
+  if (s) {
+    out += '\n\nסיכום:\n' + s.summary;
+    for (const [k, label] of [['key_points', 'נקודות עיקריות'], ['decisions', 'החלטות'], ['action_items', 'משימות']])
+      if (s[k]?.length) out += `\n\n${label}:\n` + s[k].map(x => '- ' + x).join('\n');
+  }
+  if (r.transcript) out += '\n\nתמלול:\n' + r.transcript;
+  return out;
+}
+function render(r) {
+  const box = $('result');
+  box.replaceChildren(el('h2', r.title || r.name));
+  const s = r.summary;
+  if (s) {
+    box.append(el('p', s.summary, 'text'));
+    for (const [k, label] of [['key_points', 'נקודות עיקריות'], ['decisions', 'החלטות'], ['action_items', 'משימות']]) {
+      if (!s[k]?.length) continue;
+      const ul = el('ul');
+      s[k].forEach(x => ul.append(el('li', x)));
+      box.append(el('h3', label), ul);
+    }
+  }
+  if (r.transcript) box.append(el('h3', 'תמלול'), el('div', r.transcript, 'text'));
+  const row = el('div', '', 'row');
+  const copy = el('button', 'העתקה');
+  copy.onclick = async () => {
+    try { await navigator.clipboard.writeText(asText(r)); copy.textContent = 'הועתק'; }
+    catch { copy.textContent = 'ההעתקה נכשלה'; }
+  };
+  row.append(copy);
+  if (navigator.share) {
+    const share = el('button', 'שיתוף');
+    share.onclick = () => navigator.share({ text: asText(r) }).catch(() => {});
+    row.append(share);
+  }
+  box.append(row);
+  box.hidden = false;
+}
+
+function loadHistory() { try { return JSON.parse(store.get('history', '[]')); } catch { return []; } }
+function saveHistory(items) {
+  while (items.length && !store.set('history', JSON.stringify(items))) items.pop();
+  drawHistory();
+}
+function drawHistory() {
+  const items = loadHistory();
+  $('historyBox').hidden = !items.length;
+  $('history').replaceChildren(...items.map(r => {
+    const row = el('div', '', 'row');
+    const open = el('button', `${r.title || r.name} · ${r.date}`);
+    open.onclick = () => { render(r); $('result').scrollIntoView({ behavior: 'smooth' }); };
+    const del = el('button', 'מחיקה');
+    del.onclick = () => { if (confirm('למחוק את התוצאה?')) { saveHistory(loadHistory().filter(x => x.id !== r.id)); $('result').hidden = true; } };
+    row.append(open, del);
+    return row;
+  }));
+}
+
+/* ---------- run ---------- */
+async function run() {
+  if (!store.get('key', '')) { $('settings').open = true; $('key').focus(); status('צריך להזין מפתח API בהגדרות.', true); return; }
+  busy = true;
+  $('go').disabled = true;
+  $('result').hidden = true;
+  const current = file, mode = $('mode').value;
+  const r = { id: Date.now(), name: current.name, date: new Date().toLocaleString('he-IL', { dateStyle: 'short', timeStyle: 'short' }) };
+  let uploaded, lock;
+  try {
+    try { lock = await navigator.wakeLock?.request('screen'); } catch {}
+    status('קורא את הקובץ…');
+    uploaded = await prepare(current, mimeOf(current));
+    if (mode !== 'transcript') {
+      status('מסכם…');
+      const out = await generate(uploaded.part, SUMMARY_PROMPT, SUMMARY_CONFIG);
+      r.summary = JSON.parse(out.text);
+      r.title = r.summary.title;
+      render(r);
+    }
+    if (mode !== 'summary') {
+      status('מתמלל… בהקלטה ארוכה זה לוקח כמה דקות.');
+      const out = await generate(uploaded.part, TRANSCRIPT_PROMPT);
+      r.transcript = out.text + (out.cut ? '\n\n[התמלול נקטע כי ההקלטה ארוכה מדי]' : '');
+      render(r);
+    }
+    status('מוכן.');
+    try { await db('readwrite', s => s.delete('pending')); } catch {}
+  } catch (err) {
+    status(err instanceof TypeError ? 'אין חיבור לשרת. בדוק את הרשת ונסה שוב.' : err.message, true);
+  } finally {
+    if (r.summary || r.transcript) saveHistory([r, ...loadHistory()].slice(0, 30));
+    if (uploaded?.name) call(`${API}/v1beta/${uploaded.name}`, { method: 'DELETE' }, 1).catch(() => {});
+    lock?.release().catch(() => {});
+    busy = false;
+    $('go').disabled = !file;
+  }
+}
+
+/* ---------- init ---------- */
+$('pick').onchange = e => { if (e.target.files[0]) setFile(e.target.files[0]); };
+$('go').onclick = run;
+$('mode').value = store.get('mode', 'both');
+$('mode').onchange = () => store.set('mode', $('mode').value);
+$('key').value = store.get('key', '');
+$('model').value = store.get('model', DEFAULT_MODEL);
+$('save').onclick = () => {
+  const ok = store.set('key', $('key').value.trim()) && store.set('model', $('model').value.trim() || DEFAULT_MODEL);
+  $('settings').open = !ok;
+  status(ok ? 'ההגדרות נשמרו.' : 'השמירה נכשלה בדפדפן הזה.', !ok);
+};
+if (!store.get('key', '')) $('settings').open = true;
+drawHistory();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+
+(async () => {
+  const shared = new URLSearchParams(location.search).get('shared');
+  try {
+    const p = await db('readonly', s => s.get('pending'));
+    if (p) setFile(new File([p.blob], p.name, { type: p.type }));
+    if (shared === 'ok' && p) status('ההקלטה התקבלה. לחץ "התחל".');
+  } catch {}
+  if (shared && shared !== 'ok') status('לא הצלחתי לקבל את הקובץ ששותף. נסה לבחור אותו כאן.', true);
+  if (shared) window.history.replaceState(null, '', './');
+})();
+</script>
+</body>
+</html>
