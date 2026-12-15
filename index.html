@@ -30,6 +30,13 @@ input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
 ul{margin:2px 0;padding-inline-start:20px}
 summary{cursor:pointer;font-weight:600}
 progress{width:100%;height:10px;margin-top:12px;accent-color:var(--accent)}
+mark{background:#ffd54d;color:#000;border-radius:3px;padding:0 1px}
+.line{padding:2px 0}
+.line.flash{background:color-mix(in srgb,var(--accent) 22%,transparent);border-radius:6px}
+.hit{display:block;width:100%;text-align:start;margin:4px 0;padding:8px 10px}
+.hit b{color:var(--accent);margin-inline-end:6px;unicode-bidi:plaintext}
+.matches{max-height:220px;overflow:auto;margin:6px 0}
+input[type=search]{margin:8px 0 4px}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -55,7 +62,7 @@ progress{width:100%;height:10px;margin-top:12px;accent-color:var(--accent)}
 <section class="card" id="result" hidden></section>
 
 <section class="card" id="historyBox" hidden>
-  <details><summary>תוצאות קודמות</summary><div id="history"></div></details>
+  <details><summary>תוצאות קודמות</summary><input type="search" id="hq" placeholder="חיפוש בכל התוצאות" autocomplete="off"><div id="history"></div></details>
 </section>
 
 <section class="card">
@@ -307,6 +314,73 @@ function el(tag, text, cls) {
   if (cls) e.className = cls;
   return e;
 }
+/* ---------- search ---------- */
+// Ignores niqqud, quotes and case, so ברידג' matches ברידג and prefixed forms match too.
+const DROP = /[\u0591-\u05C7'"’”“׳״`]/;
+function norm(str) {
+  let t = '';
+  const map = [];
+  for (let i = 0; i < str.length; i++) {
+    if (DROP.test(str[i])) continue;
+    t += str[i].toLowerCase();
+    map.push(i);
+  }
+  return { t, map };
+}
+const normText = str => norm(str).t.trim();
+function findAll(line, q) {
+  const out = [], { t, map } = norm(line);
+  if (!q) return out;
+  for (let i = t.indexOf(q); i !== -1; i = t.indexOf(q, i + q.length))
+    out.push([map[i], map[i + q.length - 1] + 1]);
+  return out;
+}
+const TIME = /^\s*\[((?:\d+:)?\d+:\d\d)\]/;
+let query = '', viewing = null;
+
+/* Draws the transcript line by line, highlighting hits; returns the hits. */
+function drawTranscript(box, text, q) {
+  const hits = [];
+  let time = '';
+  box.replaceChildren(...text.split('\n').map(line => {
+    const div = el('div', '', 'line');
+    time = (line.match(TIME) || [])[1] || time;
+    let pos = 0;
+    const found = findAll(line, q);
+    for (const [a, b] of found) {
+      div.append(line.slice(pos, a));
+      const m = el('mark', line.slice(a, b));
+      div.append(m);
+      pos = b;
+    }
+    div.append(line.slice(pos));
+    if (found.length) hits.push({ div, time, line: line.replace(TIME, '').trim(), n: found.length });
+    return div;
+  }));
+  return hits;
+}
+
+function applySearch() {
+  const box = $('transcript');
+  if (!box || !viewing?.transcript) return;
+  const q = normText(query);
+  const hits = drawTranscript(box, viewing.transcript, q);
+  const list = $('matches'), count = $('count');
+  list.replaceChildren();
+  count.textContent = q ? (hits.length ? `${hits.reduce((a, h) => a + h.n, 0)} תוצאות ב-${hits.length} שורות` : 'לא נמצא') : '';
+  hits.slice(0, 50).forEach(h => {
+    const b = el('button', '', 'hit');
+    b.append(el('b', h.time ? `[${h.time}]` : '[–]'), h.line.length > 90 ? h.line.slice(0, 90) + '…' : h.line);
+    b.onclick = () => {
+      h.div.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      h.div.classList.add('flash');
+      setTimeout(() => h.div.classList.remove('flash'), 1800);
+    };
+    list.append(b);
+  });
+  if (hits.length > 50) list.append(el('p', `מוצגות 50 הראשונות מתוך ${hits.length}`, 'muted'));
+}
+
 function asText(r) {
   let out = r.title || r.name;
   const s = r.summary;
@@ -331,10 +405,18 @@ function render(r) {
       box.append(el('h3', label), ul);
     }
   }
+  viewing = r;
   if (r.transcript) {
-    const t = el('div', r.transcript, 'text');
+    const q = el('input');
+    q.type = 'search'; q.id = 'q'; q.placeholder = 'חיפוש בתמלול'; q.autocomplete = 'off'; q.value = query;
+    q.setAttribute('enterkeyhint', 'search');
+    q.oninput = () => { query = q.value; applySearch(); };
+    const t = el('div', '', 'text');
     t.id = 'transcript';
-    box.append(el('h3', 'תמלול'), t);
+    box.append(el('h3', 'תמלול'), q, el('p', '', 'muted'), el('div', '', 'matches'), t);
+    box.children[box.children.length - 3].id = 'count';
+    box.children[box.children.length - 2].id = 'matches';
+    applySearch();
   }
   const row = el('div', '', 'row');
   const copy = el('button', 'העתקה');
@@ -358,17 +440,30 @@ function saveHistory(items) {
   drawHistory();
 }
 function drawHistory() {
-  const items = loadHistory();
-  $('historyBox').hidden = !items.length;
-  $('history').replaceChildren(...items.map(r => {
+  const all = loadHistory();
+  $('historyBox').hidden = !all.length;
+  const hq = normText($('hq').value);
+  const rows = [];
+  for (const r of all) {
+    let snippet = null;
+    if (hq) {
+      const sm = r.summary ? [r.summary.summary, ...(r.summary.key_points || []), ...(r.summary.decisions || []), ...(r.summary.action_items || [])].join('\n') : '';
+      const inTranscript = (r.transcript || '').split('\n').find(l => norm(l).t.includes(hq));
+      const inRest = norm([r.title, r.name, sm].filter(Boolean).join('\n')).t.includes(hq);
+      if (!inTranscript && !inRest) continue;
+      if (inTranscript) snippet = inTranscript.length > 80 ? inTranscript.slice(0, 80) + '…' : inTranscript;
+    }
     const row = el('div', '', 'row');
     const open = el('button', `${r.title || r.name} · ${r.date}`);
-    open.onclick = () => { render(r); $('result').scrollIntoView({ behavior: 'smooth' }); };
+    open.onclick = () => { query = $('hq').value; render(r); $('result').scrollIntoView({ behavior: 'smooth' }); };
     const del = el('button', 'מחיקה');
     del.onclick = () => { if (confirm('למחוק את התוצאה?')) { saveHistory(loadHistory().filter(x => x.id !== r.id)); $('result').hidden = true; } };
     row.append(open, del);
-    return row;
-  }));
+    rows.push(row);
+    if (snippet) rows.push(el('p', snippet, 'muted'));
+  }
+  if (hq && !rows.length) rows.push(el('p', 'לא נמצא', 'muted'));
+  $('history').replaceChildren(...rows);
 }
 
 /* ---------- run ---------- */
@@ -395,7 +490,7 @@ async function run() {
         if (!started) { started = true; stop(true); shown = +$('bar').value || 0; percent(shown); status(label); }
         r.transcript = text;
         const live = !$('result').hidden && $('transcript');
-        if (live) live.textContent = text; else render(r);
+        if (live) { viewing = r; applySearch(); } else render(r);
         const last = [...text.matchAll(/\[(?:(\d+):)?(\d+):(\d\d)\]/g)].pop();
         if (last && duration) {
           const at = (+last[1] || 0) * 3600 + +last[2] * 60 + +last[3];
@@ -425,7 +520,8 @@ async function run() {
     try { await db('readwrite', s => s.delete('pending')); } catch {}
   } catch (err) {
     if (r.transcript && !complete) { r.transcript += '\n\n[התמלול נקטע לפני הסוף]'; render(r); }
-    status(err instanceof TypeError ? 'אין חיבור לשרת. בדוק את הרשת ונסה שוב.' : err.message, true);
+    console.error(err);
+    status(err instanceof TypeError && /fetch|network|load failed/i.test(err.message) ? 'אין חיבור לשרת. בדוק את הרשת ונסה שוב.' : err.message, true);
   } finally {
     stopProgress();
     if (r.summary || r.transcript) saveHistory([r, ...loadHistory()].slice(0, 30));
@@ -439,6 +535,7 @@ async function run() {
 /* ---------- init ---------- */
 $('pick').onchange = e => { if (e.target.files[0]) setFile(e.target.files[0]); };
 $('go').onclick = run;
+$('hq').oninput = drawHistory;
 $('mode').value = store.get('mode', 'both');
 $('mode').onchange = () => store.set('mode', $('mode').value);
 $('key').value = store.get('key', '');
